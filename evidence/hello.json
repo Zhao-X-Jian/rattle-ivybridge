@@ -1,0 +1,32 @@
+{
+  "cpu": "Intel(R) Core(TM) i3-3110M CPU @ 2.40GHz",
+  "platform": "Linux x86-64",
+  "python": "3.14.4",
+  "sha256": {
+    "ivy": "4981de06dca2f2a56d0c9800a6108338c22083e74701270780c72d9430cd6480",
+    "bin/rattle": "b302c4da98c927f731e992e24316b18c0096f09a4fcb0417b608b61812911019",
+    "tests/hello.rt": "2f3612746b5145cb316451b06be4b4bd4556bbbc401443808ff5daeb2ad901fe"
+  },
+  "mode": "dev",
+  "stdout": "hello",
+  "binary_bytes": 177632,
+  "warmup_excluded": 1,
+  "wall_ns": [
+    167443646,
+    166093950,
+    165365537,
+    166937940,
+    164940882,
+    167617210,
+    165270857
+  ],
+  "maxrss_kib": [
+    23192,
+    23192,
+    23192,
+    23192,
+    23192,
+    23192,
+    23320
+  ]
+}

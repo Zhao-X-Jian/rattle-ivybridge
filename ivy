@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Build a single Rattle executable with the Ivy Bridge SDK."""
+
+import argparse
+import os
+import platform
+import resource
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+LIBS = "core os access heap global alloc std".split()
+MODES = {"dev": [], "base": ["--baseline"], "o3": ["-O3"]}
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Rattle for Ivy Bridge · Linux x86-64 · code generation only"
+    )
+    parser.add_argument(
+        "source", type=Path, help="a .rt executable crate using core and std"
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        required=True,
+        help="new executable, never overwritten",
+    )
+    parser.add_argument("--mode", choices=MODES, default="dev", help="default: dev")
+    args = parser.parse_args()
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        parser.error("requires x86-64 Linux")
+    features = {"avx", "sse4_2", "popcnt"}
+    flags = [
+        set(line.split(":", 1)[1].split())
+        for line in Path("/proc/cpuinfo").read_text().splitlines()
+        if line.startswith("flags") and ":" in line
+    ]
+    if not flags or not all(features <= f for f in flags):
+        parser.error("requires AVX, SSE4.2 and POPCNT enabled")
+    src = args.source.resolve()
+    dst = args.output.absolute()
+    if not src.is_file() or "," in str(src) or "," in str(ROOT):
+        parser.error(
+            "use an existing source file and avoid commas in source and SDK paths"
+        )
+    if os.path.lexists(dst) or not dst.parent.is_dir():
+        parser.error("output must be a new file in an existing directory")
+    compiler = ROOT / "bin" / "rattle"
+    if not compiler.is_file() or not (ROOT / "lib" / "std.rti").is_file():
+        parser.error(
+            "missing compiler or libraries: extract the Linux SDK from GitHub Releases"
+        )
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".ivy-") as tmp:
+        binary = Path(tmp) / "binary"
+        command = [
+            compiler,
+            "build",
+            "--unproved",
+            "--processor",
+            "ivybridge",
+            *MODES[args.mode],
+            "--threads",
+            "1",
+            "--crate-name",
+            "program",
+            "--output",
+            binary,
+            "--library-crates",
+            ",".join(LIBS),
+            *(f"{k}={ROOT}/lib/{k}.rti" for k in LIBS),
+            f"program={src},core,std",
+        ]
+        status = subprocess.run(command, cwd=ROOT).returncode
+        if status:
+            return status if status > 0 else 128 - status
+        # No rename-overwrite race: link fails if another process claimed dst.
+        os.link(binary, dst)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as exc:
+        sys.exit(f"ivy: {exc}")

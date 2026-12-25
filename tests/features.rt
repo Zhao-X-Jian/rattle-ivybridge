@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+use std::simd::prelude::*;
+
+#[inline(never)]
+fn words(x: u64, y: u64, k: u32) -> u64 {
+    let p = (x as u128) * (y as u128);
+    let a = x.wrapping_shl(k) ^ y.wrapping_shr(k);
+    let b = ((x as i64) >> (k & 63)) as u64;
+    let low = x & x.wrapping_neg();
+    let rem = y & y.wrapping_sub(1);
+    let mask = (!x) & y;
+    let n = (x.leading_zeros() * 257 + y.trailing_zeros()) as u64;
+    (a ^ b ^ low ^ rem ^ mask ^ n ^ (p >> 64) as u64).rotate_left(17)
+}
+
+#[inline(never)]
+fn lanes(x: u32, y: u32) -> u32 {
+    let a = Simd::<u32,8>::from_array([x, y, x, 3, 7, y, 11, 19]);
+    let b = Simd::<u32,8>::splat(y);
+    let c = (a + b) ^ (a * b);
+    let d = (c << (a & Simd::splat(31))) ^ c.reverse();
+    let mut sum = 0u32;
+    for v in d.to_array() { sum = sum.wrapping_mul(17).wrapping_add(v); }
+    sum
+}
+
+#[inline(never)]
+fn fused(x: f64, y: f64, a: f32, b: f32) {
+    println!("{} {}",x.mul_add(y, -1.0).to_bits(),a.mul_add(b, -1.0).to_bits());
+}
+
+fn main() {
+    let mut acc = 19u64;
+    for arg in std::env::args().skip(1) {
+        let x = arg.parse::<u64>().unwrap();
+        for k in 0..129u32 {
+            acc = words(x,acc,k) ^ (lanes(x as u32,acc as u32) as u64);
+        }
+        println!("{} {} {}",acc,x.leading_zeros(),x.trailing_zeros());
+    }
+    fused(1.0000000000000002, 0.9999999999999998, 1.00000011920928955078125, 0.99999988079071044921875);
+}

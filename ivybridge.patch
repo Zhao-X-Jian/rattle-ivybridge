@@ -1,0 +1,684 @@
+diff --git a/rattle/compiler/backend/codegen/baseline/src/memory/routines.rt b/rattle/compiler/backend/codegen/baseline/src/memory/routines.rt
+index bc9e3f6a8532cd8eb85879bcdc33fc3d15bd1464..5fe9c2051fa99dd1db2e873fc06842ae0e56f161 100644
+--- a/rattle/compiler/backend/codegen/baseline/src/memory/routines.rt
++++ b/rattle/compiler/backend/codegen/baseline/src/memory/routines.rt
+@@ -152,6 +152,15 @@ fn unless_same(asm: &mut Assembler, ahead: u8, to: Label)
+     ensures appends { Appends asm.old asm.new (spec.UnlessSame ahead to) }
+     ensures settles { SettlesWithin asm.old asm.new 75 }
+ {
++    // The AVX2 compare is followed only by a test for *all* four words.
++    // Keep the same mismatch exit, including its bytewise tie breaker.
++    if limits::ivybridge() {
++        unless_equal(asm, ahead, to);
++        unless_equal(asm, ahead + 8, to);
++        unless_equal(asm, ahead + 16, to);
++        unless_equal(asm, ahead + 24, to);
++        return;
++    }
+     asm.emit(LoadWide(at(Rdi, ahead as i32)));
+     asm.emit(EqualWide(at(Rsi, ahead as i32)));
+     asm.emit(SignsWide(Rax));
+diff --git a/rattle/compiler/backend/codegen/optimizing/x86/assemble/BUILD.bazel b/rattle/compiler/backend/codegen/optimizing/x86/assemble/BUILD.bazel
+index 3a1890e11818d3bc3491a781087e6df6176e06a0..a4e9e35596dd1477e41bc502578ec7ecca16d11d 100644
+--- a/rattle/compiler/backend/codegen/optimizing/x86/assemble/BUILD.bazel
++++ b/rattle/compiler/backend/codegen/optimizing/x86/assemble/BUILD.bazel
+@@ -24,6 +24,7 @@ rattle_library(
+         "//compiler/backend/x86/inst:x64",
+         "//compiler/backend/x86/machine",
+         "//compiler/lemmas/goals:goal_lemmas",
++        "//compiler/limits",
+         "//library/std",
+     ],
+ )
+diff --git a/rattle/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt b/rattle/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt
+index 92c8dc7d73969447f4b7fe000532bd9de1311a8f..f3b89b70cbab96aef2666dd2079cdd6474675c84 100644
+--- a/rattle/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt
++++ b/rattle/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt
+@@ -57,6 +57,18 @@ fn instruction(inst: &Inst, bytes: &mut [u8], at: usize) -> Wrote
+     ensures agree { Agree bytes.old bytes.new 0 at }
+     ensures spelled { Ended (λ e. Spelled bytes.new at e inst.now) result }
+ {
++    if limits::ivybridge() {
++        // Sizes are measured by the same expansion before branch relaxation.
++        let mut buf = Vec::new();
++        if !x64_encode::can_encode(inst) || !x64_encode::ivy::expand(inst, &mut buf)
++            || buf.len() > 80 || at + buf.len() > bytes.len() {
++            return Wrote::Wrong;
++        }
++        if !buf.is_empty() {
++            bytes[at..at + buf.len()].copy_from_slice(&buf);
++            return Wrote::Until { end: at + buf.len() };
++        }
++    }
+     match x64_encode::try_encode(inst, bytes, at) {
+         Some(end) => Wrote::Until { end },
+         None => Wrote::Wrong,
+diff --git a/rattle/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt b/rattle/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt
+index 592573e836451422d5900bb7da821aa21257ea96..92c4c4bdc48c8ffbf9605834f7660114ca3be66e 100644
+--- a/rattle/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt
++++ b/rattle/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt
+@@ -74,10 +74,19 @@ fn near_len(item: &Item) -> usize
+     ensures { result ≤ 15 }
+ {
+     match item {
+-        Item::Inst { inst } => match x64_encode::try_len(inst) {
+-            Some(len) => len,
+-            None => 0,
+-        },
++        Item::Inst { inst } => {
++            if limits::ivybridge() {
++                let mut buf = Vec::new();
++                if !x64_encode::can_encode(inst) || !x64_encode::ivy::expand(inst, &mut buf) || buf.len() > 80 {
++                    return 0;
++                }
++                if !buf.is_empty() { return buf.len(); }
++            }
++            match x64_encode::try_len(inst) {
++                Some(len) => len,
++                None => 0,
++            }
++        }
+         Item::Here { .. } => 0,
+         Item::Jmp { .. } | Item::Call { .. } | Item::Tail { .. } => 5,
+         Item::Jcc { .. } => 6,
+diff --git a/rattle/compiler/backend/codegen/quick/src/encode.rt b/rattle/compiler/backend/codegen/quick/src/encode.rt
+index 0aa66d933e8251f912b50ab0512e13ea55d4f52f..351cd5cf34f349993ed4e832d85b2ce7f71c5b24 100644
+--- a/rattle/compiler/backend/codegen/quick/src/encode.rt
++++ b/rattle/compiler/backend/codegen/quick/src/encode.rt
+@@ -110,6 +110,7 @@ struct Reference {
+ 
+ #[derive(Drop)]
+ pub struct Encoder {
++    declined_isa: bool,
+     bytes: Vec<u8>,
+     jumps: Table<Jump>,
+     labels: Table<Point>,
+@@ -136,6 +137,7 @@ impl Encoder {
+ 
+     pub fn new() -> Encoder {
+         Encoder {
++            declined_isa: false,
+             bytes: Vec::new(),
+             jumps: Table::new(),
+             labels: Table::new(),
+@@ -156,6 +158,7 @@ impl Encoder {
+     pub fn clear(&mut self)
+         ensures { IsClear self.new }
+     {
++        self.declined_isa = false;
+         self.bytes.clear();
+         self.jumps.clear();
+         self.references.clear();
+@@ -211,6 +214,17 @@ impl Encoder {
+         requires { Encodable inst.now }
+         ensures { Fit inst.now × Puts self.old self.new (bytes_of inst.now) }
+     {
++        if limits::ivybridge() {
++            let mut buf = Vec::new();
++            if !x64_encode::can_encode(inst) || !x64_encode::ivy::expand(inst, &mut buf) {
++                self.declined_isa = true;
++                return;
++            }
++            if !buf.is_empty() {
++                self.bytes.extend_from_slice(&buf);
++                return;
++            }
++        }
+         let mut room = [0u8; MAX_LENGTH];
+         let end = x64_encode::encode(inst, &mut room, 0);
+         for index in 0..end {
+@@ -350,7 +364,7 @@ impl Encoder {
+         ensures has_bytes { IfSome result λ code. length self.old.bytes ≤ length code.bytes }
+     {
+         let count = self.jumps.len();
+-        if self.bytes.len() + 6 * count as usize > MAX_OFFSET as usize {
++        if self.declined_isa || self.bytes.len() + 6 * count as usize > MAX_OFFSET as usize {
+             return None;
+         }
+         self.outline.lay(
+diff --git a/rattle/compiler/backend/codegen/quick/src/encode/floats.rt b/rattle/compiler/backend/codegen/quick/src/encode/floats.rt
+index 6b8c9f7c9821c9c6642f23205b583f20d6cf83ba..074036ec1a77c721bb161e9874f6946efd861287 100644
+--- a/rattle/compiler/backend/codegen/quick/src/encode/floats.rt
++++ b/rattle/compiler/backend/codegen/quick/src/encode/floats.rt
+@@ -195,6 +195,10 @@ where
+         → Adds out.old out.new [ vexed (Op.Fma (float_of width) (xmm to) (xmm left) (xm_of right)) ]
+     }
+ {
++    if limits::ivybridge() {
++        out.declined_isa = true; // baseline scalarizes and uses software FMA
++        return;
++    }
+     out.byte(0xC4);
+     out.byte(0xE2 - to / 8 % 2 * 128 - right.base / 8 % 2 * 32);
+     out.byte(width / 8 % 2 * 128 + (15 - left % 16) * 8 + 1);
+@@ -213,6 +217,10 @@ where
+             [ vexed (Op.MixLanes (mix_of width) (xmm to) (xmm left) (xm_of right)) ]
+     }
+ {
++    if limits::ivybridge() {
++        out.declined_isa = true; // baseline scalarizes and uses software FMA
++        return;
++    }
+     out.byte(0xC4);
+     out.byte(0xE2 - to / 8 % 2 * 128 - right.base / 8 % 2 * 32);
+     out.byte(width / 8 % 2 * 128 + (15 - left % 16) * 8 + 1);
+diff --git a/rattle/compiler/backend/codegen/quick/src/encode/vectors.rt b/rattle/compiler/backend/codegen/quick/src/encode/vectors.rt
+index 8113e5e29a3d15a785664b19492e9f5c9621e29e..c71b58a958d1b87fb526bd083b88bdc62563676f 100644
+--- a/rattle/compiler/backend/codegen/quick/src/encode/vectors.rt
++++ b/rattle/compiler/backend/codegen/quick/src/encode/vectors.rt
+@@ -297,6 +297,16 @@ where
+     if width == 8 {
+         out.four(low(bits >> 32));
+     }
++    if limits::ivybridge() {
++        // RAX already holds the constant. Avoid an AVX2 RIP-relative broadcast.
++        super::floats::to_xmm(out, width, to, RAX);
++        let dst = xmm(to);
++        out.general(&Inst::Op {
++            coding: Coding::Vex,
++            op: Op::Vector { by: Whole::Spread { w: lane(width) }, dst, first: dst, src: Xm::Xmm { xmm: dst } },
++        });
++        return;
++    }
+     read_back(out, width, to % 16);
+ }
+ 
+diff --git a/rattle/compiler/backend/codegen/quick/src/encode/words.rt b/rattle/compiler/backend/codegen/quick/src/encode/words.rt
+index 66f8f32d6a6bc7a7d677e1af8a8e1280534b6ae9..cd231de27854ecf02523013177bd7e09cabfbf07 100644
+--- a/rattle/compiler/backend/codegen/quick/src/encode/words.rt
++++ b/rattle/compiler/backend/codegen/quick/src/encode/words.rt
+@@ -208,6 +208,20 @@ where
+     out.byte(count);
+ }
+ 
++fn ivy_size(width: u8) -> machine::Size {
++    if width == 8 { machine::Size::S64 } else { machine::Size::S32 }
++}
++
++fn ivy_reg(n: u8) -> machine::Reg { machine::Reg { n: n as u32 } }
++
++// Both count and shift_by use only direct or base+disp operands.
++fn ivy_rm(from: Rm) -> x64::Rm {
++    let base = ivy_reg(from.base);
++    if from.scale == DIRECT { return x64::Rm::Reg { reg: base }; }
++    let disp = i32::from_le_bytes(from.offset.to_le_bytes());
++    x64::Rm::Mem { mem: x64::Mem::Base { base, disp } }
++}
++
+ /// `from` has no index.
+ #[inline(always)]
+ pub fn shift_by<level l>(out: &mut Encoder, operator: u8, width: u8, to: u8, from: Rm, count: u8)
+@@ -231,6 +245,17 @@ where
+                   (register count)) ]
+     }
+ {
++    if limits::ivybridge() {
++        let op = if operator == SHL { x64::ThreeOp::Shlx }
++            else if operator == SAR { x64::ThreeOp::Sarx } else { x64::ThreeOp::Shrx };
++        out.general(&x64::Inst::Op {
++            coding: x64::Coding::Plain,
++            op: x64::Op::Three {
++                op, s: ivy_size(width), dst: ivy_reg(to), src: ivy_rm(from), by: ivy_reg(count),
++            },
++        });
++        return;
++    }
+     let which = if operator == SHL {
+         1
+     } else if operator == SAR {
+@@ -289,6 +314,14 @@ where
+             [ instruction (Op.Bits (bits_of which) (size_of width) (register to) (rm_of from)) ]
+     }
+ {
++    if limits::ivybridge() && which != 0xB8 {
++        let op = if which == 0xBC { x64::BitsOp::Tzcnt } else { x64::BitsOp::Lzcnt };
++        out.general(&x64::Inst::Op {
++            coding: x64::Coding::Plain,
++            op: x64::Op::Bits { op, s: ivy_size(width), dst: ivy_reg(to), src: ivy_rm(from) },
++        });
++        return;
++    }
+     out.op(width, 0xF3_0100 + which as u32, to, from);
+ }
+ 
+diff --git a/rattle/compiler/backend/x86/assembler/src/encode.rt b/rattle/compiler/backend/x86/assembler/src/encode.rt
+index 3ae33d7ff3ad55cd5cca542d9743b95eb436b894..bb673a6cca26ba6812ee91c9338d811c70829dc3 100644
+--- a/rattle/compiler/backend/x86/assembler/src/encode.rt
++++ b/rattle/compiler/backend/x86/assembler/src/encode.rt
+@@ -21,6 +21,9 @@ pub fn encode(out: &mut Vec<u8>, instruction: Instruction)
+     ensures bytes { out.new ≡ out.old ++ spec.encode instruction }
+     ensures in_range { spec.InRange instruction }
+ {
++    if limits::ivybridge() && ivy(out, instruction) {
++        return;
++    }
+     match instruction {
+         Mov(r, Reg(from)) => direct(out, REX_W, 0x8B, number(r), number(from)),
+         Mov(r, Mem(from)) => indirect(out, REX_W, 0x8B, number(r), from),
+@@ -113,6 +116,46 @@ pub fn encode(out: &mut Vec<u8>, instruction: Instruction)
+     }
+ }
+ 
++// Expand before any labels/relocations settle. All baseline users of Bits
++// use the count, not its flags. BSF and BSR leave zero inputs undefined.
++fn ivy(out: &mut Vec<u8>, inst: Instruction) -> bool {
++    match inst {
++        Bits(BitsOp::Lzcnt, r, from) | Bits(BitsOp::Tzcnt, r, from) => {
++            let leading = matches!(inst, Bits(BitsOp::Lzcnt, ..));
++            let opcode = if leading { 0x0FBD } else { 0x0FBC };
++            direct(out, REX_W, opcode, number(r), number(from));
++            out.extend_from_slice(&[0x75, if number(r) < 8 { 5 } else { 6 }]);
++            constant(out, r, if leading { 127 } else { 64 });
++            if leading {
++                direct(out, REX_W, 0x83, 6, number(r));
++                out.push(63);
++            }
++        }
++        Rorx(r, count) => {
++            out.push(0x9C);
++            direct(out, REX_W, 0xC1, 1, number(r));
++            out.extend_from_slice(&[count, 0x9D]);
++        }
++        SpreadWide(x) => {
++            // vmovddup xmm15,xmmN; vinsertf128 ymm15,ymm15,xmm15,1.
++            out.extend_from_slice(&[0xC5, 0x7B, 0x12, 0xF8 + xmm_number(x),
++                0xC4, 0x43, 0x05, 0x18, 0xFF, 1]);
++        }
++        MulAdd(precision, sum, x, y) => {
++            // number/remainder.rt fixes these registers. Do not replace a
++            // fused operation with two separately rounded operations.
++            assert!(xmm_number(sum) == 0 && xmm_number(x) == 1 && xmm_number(y) == 2);
++            match precision {
++                Precision::Double => out.extend_from_slice(crate::software::FMA),
++                Precision::Single => out.extend_from_slice(crate::software::FMAF),
++            }
++        }
++        EqualWide(_) => unreachable!(), // selected away by memory/routines.rt
++        _ => return false,
++    }
++    true
++}
++
+ fn constant(out: &mut Vec<u8>, r: Register, n: u64)
+     ensures { out.new ≡ out.old ++ spec.constant r n }
+ {
+diff --git a/rattle/compiler/backend/x86/assembler/src/lib.rt b/rattle/compiler/backend/x86/assembler/src/lib.rt
+index 581578028df11f8f6af5054fe8b81917437f8d32..f71c2482e671cc84c60a2e1d91ce7d9cf73989d1 100644
+--- a/rattle/compiler/backend/x86/assembler/src/lib.rt
++++ b/rattle/compiler/backend/x86/assembler/src/lib.rt
+@@ -9,6 +9,7 @@
+ mod assembler;
+ mod encode;
+ mod fields;
++mod software;
+ mod instruction;
+ 
+ pub use assembler::{Assembler, Label, TooLarge, Unbound};
+diff --git a/rattle/compiler/backend/x86/encode/src/lib.rt b/rattle/compiler/backend/x86/encode/src/lib.rt
+index 4e92395830bc212664dd731bc06db3dde7153888..02659aabbc3ad9d66f3e13c105d1ca7a4aa27018 100644
+--- a/rattle/compiler/backend/x86/encode/src/lib.rt
++++ b/rattle/compiler/backend/x86/encode/src/lib.rt
+@@ -10,6 +10,7 @@ mod bits;
+ mod coding;
+ mod emit;
+ mod forms;
++pub mod ivy;
+ mod lanes;
+ mod physical;
+ mod table;
+diff --git a/rattle/compiler/cli/rattle/src/main.rt b/rattle/compiler/cli/rattle/src/main.rt
+index e34723e211758df2e87e184b0b485f7c17683641..9b60010c872a7f7f7afdbf2291d0236cdb108693 100644
+--- a/rattle/compiler/cli/rattle/src/main.rt
++++ b/rattle/compiler/cli/rattle/src/main.rt
+@@ -68,6 +68,8 @@ fn run() -> Result<(), String>
+     }
+ 
+     let arguments = Arguments::parse(&words)?;
++    // One target per process; publish it before creating the worker pool.
++    limits::select_ivybridge(arguments.ivybridge);
+     disk::remove_old_output(arguments.output)?;
+     if !arguments.if_io_tests.is_empty() && !testing::has_io_test(&arguments.if_io_tests)? {
+         return disk::write(arguments.output, &[]);
+diff --git a/rattle/compiler/cli/src/arguments.rt b/rattle/compiler/cli/src/arguments.rt
+index a091d2d5f571b9ed1dd329e52f0e222c66432c42..576602777edc5a50d8126186590d9cadb9f3097e 100644
+--- a/rattle/compiler/cli/src/arguments.rt
++++ b/rattle/compiler/cli/src/arguments.rt
+@@ -137,6 +137,10 @@ options of link and verdict:
+   --stack-size BYTES   the stack size to use when `ulimit -s` is too large (default: 8 MiB)
+   --table-space BYTES  room for the tables that generic code builds (default: 256 MiB)
+ 
++option of build, object and link (no foreign image):
++  --processor ivybridge   target AVX + SSE4.2 + POPCNT without AVX2, BMI, FMA, LZCNT or MOVBE
++                          for unproved code only; do not mix objects from different targets
++
+ option of theorem, and of verdict with no --image:
+   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
+                     too. A theorem has the code of each `asm fn` that runs on it, and a verdict
+@@ -225,6 +229,7 @@ pub struct Arguments<'a> {
+     stack_size: u64,
+     table_space: u64,
+     pub uses_avx512: bool,
++    pub ivybridge: bool,
+     pub foreign_stack: u64,
+     search_depth: u32,
+     effort: EffortConfig,
+@@ -281,6 +286,7 @@ impl<'a> Arguments<'a> {
+             stack_size: limits::DEFAULT_STACK_BYTES,
+             table_space: limits::DEFAULT_TABLE_SPACE_BYTES,
+             uses_avx512: false,
++            ivybridge: false,
+             foreign_stack: limits::DEFAULT_FOREIGN_STACK_BYTES,
+             search_depth: limits::DEFAULT_SEARCH_DEPTH,
+             effort: EffortConfig::default(),
+@@ -439,6 +445,10 @@ impl<'a> Arguments<'a> {
+     }
+ 
+     fn check_processor(&self) -> Result<(), String> {
++        if self.ivybridge && (!matches!(self.step, Step::Build | Step::Object | Step::Link)
++            || self.image.is_some()) {
++            return Err(String::from("error: ivybridge is for unproved build, object and standalone link only"));
++        }
+         let is_used = matches!(self.step, Step::Theorem | Step::Verdict) && self.image.is_none();
+         if self.uses_avx512 && !is_used {
+             return Err(String::from(
+@@ -613,7 +623,10 @@ impl<'a> Arguments<'a> {
+             "--search-depth" => self.search_depth = parse_limit(value)?,
+             "--stack-size" => self.stack_size = parse_stack_size(value)?,
+             "--table-space" => self.table_space = parse_size(value)?,
+-            "--processor" => self.uses_avx512 = parse_processor(value)?,
++            "--processor" => {
++                self.ivybridge = value == "ivybridge";
++                self.uses_avx512 = !self.ivybridge && parse_processor(value)?;
++            }
+             "--foreign-stack" => self.foreign_stack = parse_size(value)?,
+             "--threads" => self.threads = Some(parse_count(value)?),
+             "--seed" => self.seed = Some(parse_amount(value)?),
+diff --git a/rattle/compiler/cli/src/header.rt b/rattle/compiler/cli/src/header.rt
+index 365adf8694c26c452fa7c547d864d0b72bce216a..f949f900d3b06ed31c5d09aa1c6fa254e8c26d07 100644
+--- a/rattle/compiler/cli/src/header.rt
++++ b/rattle/compiler/cli/src/header.rt
+@@ -27,6 +27,7 @@ impl Kind {
+             Kind::CodegenInterface => "codegen-interface",
+             Kind::Mir => "mir",
+             Kind::Bodies => "bodies",
++            Kind::Object if limits::ivybridge() => "object-ivybridge",
+             Kind::Object => "object",
+             Kind::Proof => "proof",
+         }
+diff --git a/rattle/compiler/cli/src/lib.rt b/rattle/compiler/cli/src/lib.rt
+index d698f02f8920f60a0583a94826a7757667e2d01b..723f14df8962be5a04a19f400912fbd190820d76 100644
+--- a/rattle/compiler/cli/src/lib.rt
++++ b/rattle/compiler/cli/src/lib.rt
+@@ -32,6 +32,7 @@ use std::process::ExitCode;
+ /// An error is the text to print.
+ #[unconfined]
+ pub fn compile(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
++    limits::select_ivybridge(arguments.ivybridge);
+     match arguments.step {
+         Step::Interface => steps::interface(arguments, pool),
+         Step::CodegenInterface => steps::codegen_interface(arguments, pool),
+diff --git a/rattle/compiler/limits/src/lib.rt b/rattle/compiler/limits/src/lib.rt
+index b5af353d48b1f02cd912072c72b53d4132325475..461143e40e3973281d117c9cf0ec6cd365a06464 100644
+--- a/rattle/compiler/limits/src/lib.rt
++++ b/rattle/compiler/limits/src/lib.rt
+@@ -6,6 +6,21 @@
+ #![targets("x86_64-linux")]
+ #![total]
+ 
++use std::sync::atomic::{AtomicBool, Ordering};
++
++// The standalone code generator runs a single compilation per process.
++// This also reaches parallel workers and the generators of shared routines.
++static IVYBRIDGE: AtomicBool = AtomicBool::new(false);
++
++pub fn select_ivybridge(enabled: bool) {
++    IVYBRIDGE.store(enabled, Ordering::Relaxed);
++}
++
++#[inline(always)]
++pub fn ivybridge() -> bool {
++    IVYBRIDGE.load(Ordering::Relaxed)
++}
++
+ mod config;
+ mod effort;
+ mod flat;
+diff --git a/rattle/compiler/backend/x86/assembler/src/software.rt b/rattle/compiler/backend/x86/assembler/src/software.rt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5157d1c167e480355da30ca2aba2d0ba8d308e66
+--- /dev/null
++++ b/rattle/compiler/backend/x86/assembler/src/software.rt
+@@ -0,0 +1,3 @@
++// Generated from musl (see LICENSE-MUSL); no external calls or relocations.
++pub const FMA: &[u8] = &[156, 80, 81, 82, 86, 87, 65, 80, 65, 81, 65, 82, 65, 83, 85, 72, 137, 229, 72, 131, 228, 240, 72, 129, 236, 128, 0, 0, 0, 243, 15, 127, 76, 36, 16, 243, 15, 127, 84, 36, 32, 243, 15, 127, 92, 36, 48, 243, 15, 127, 100, 36, 64, 243, 15, 127, 108, 36, 80, 243, 15, 127, 116, 36, 96, 243, 15, 127, 124, 36, 112, 15, 40, 216, 15, 40, 193, 15, 40, 202, 15, 40, 211, 232, 200, 0, 0, 0, 243, 15, 111, 76, 36, 16, 243, 15, 111, 84, 36, 32, 243, 15, 111, 92, 36, 48, 243, 15, 111, 100, 36, 64, 243, 15, 111, 108, 36, 80, 243, 15, 111, 116, 36, 96, 243, 15, 111, 124, 36, 112, 72, 137, 236, 93, 65, 91, 65, 90, 65, 89, 65, 88, 95, 94, 90, 89, 88, 157, 233, 71, 5, 0, 0, 15, 31, 128, 0, 0, 0, 0, 102, 72, 15, 126, 194, 72, 137, 208, 72, 193, 232, 52, 137, 198, 129, 230, 0, 8, 0, 0, 37, 255, 7, 0, 0, 116, 45, 45, 52, 4, 0, 0, 72, 1, 210, 72, 193, 230, 32, 72, 185, 254, 255, 255, 255, 255, 255, 31, 0, 72, 33, 202, 72, 15, 186, 234, 53, 72, 146, 137, 209, 72, 9, 241, 72, 137, 202, 195, 15, 31, 64, 0, 242, 15, 89, 5, 192, 4, 0, 0, 102, 72, 15, 126, 194, 72, 137, 209, 72, 193, 233, 52, 129, 225, 255, 7, 0, 0, 141, 129, 141, 251, 255, 255, 185, 204, 3, 0, 0, 72, 15, 68, 193, 235, 173, 102, 46, 15, 31, 132, 0, 0, 0, 0, 0, 15, 31, 0, 243, 15, 30, 250, 85, 102, 15, 40, 216, 72, 137, 229, 65, 87, 65, 86, 83, 72, 131, 236, 8, 232, 102, 255, 255, 255, 102, 15, 40, 193, 72, 137, 215, 73, 137, 193, 232, 87, 255, 255, 255, 102, 15, 40, 194, 73, 137, 192, 73, 137, 210, 232, 72, 255, 255, 255, 129, 255, 202, 3, 0, 0, 127, 29, 65, 129, 250, 202, 3, 0, 0, 127, 20, 129, 250, 202, 3, 0, 0, 126, 39, 102, 15, 40, 194, 129, 250, 203, 3, 0, 0, 116, 12, 242, 15, 89, 217, 102, 15, 40, 195, 242, 15, 88, 194, 72, 131, 196, 8, 91, 65, 94, 65, 95, 93, 195, 15, 31, 64, 0, 72, 137, 198, 68, 137, 200, 73, 193, 233, 32, 69, 137, 195, 72, 137, 195, 73, 193, 232, 32, 73, 15, 175, 195, 76, 137, 201, 73, 15, 175, 203, 69, 49, 219, 73, 15, 175, 216, 77, 15, 175, 200, 76, 141, 4, 25, 73, 193, 224, 32, 76, 1, 192, 65, 15, 146, 195, 73, 137, 192, 72, 141, 4, 25, 137, 209, 72, 193, 232, 32, 65, 128, 195, 255, 70, 141, 28, 23, 73, 17, 193, 68, 41, 217, 133, 201, 15, 142, 84, 1, 0, 0, 131, 249, 63, 15, 142, 131, 1, 0, 0, 137, 200, 68, 141, 90, 192, 69, 49, 255, 131, 232, 64, 116, 69, 131, 248, 63, 15, 143, 188, 2, 0, 0, 185, 64, 0, 0, 0, 77, 137, 198, 41, 193, 73, 211, 230, 137, 203, 137, 193, 77, 133, 246, 65, 15, 149, 198, 73, 211, 232, 137, 217, 69, 15, 182, 246, 77, 9, 240, 77, 137, 206, 73, 211, 230, 137, 193, 77, 9, 240, 73, 211, 233, 102, 46, 15, 31, 132, 0, 0, 0, 0, 0, 72, 137, 248, 76, 137, 209, 72, 193, 248, 32, 72, 193, 249, 32, 137, 199, 73, 137, 198, 72, 137, 208, 49, 207, 72, 193, 248, 32, 57, 199, 15, 132, 52, 1, 0, 0, 76, 137, 194, 49, 192, 77, 137, 202, 76, 137, 251, 76, 41, 250, 15, 146, 192, 73, 41, 242, 73, 41, 194, 121, 35, 76, 41, 206, 72, 1, 240, 76, 41, 195, 64, 15, 149, 198, 49, 255, 72, 137, 218, 64, 15, 182, 246, 72, 41, 240, 65, 57, 206, 73, 137, 194, 64, 15, 148, 199, 77, 133, 210, 15, 133, 251, 0, 0, 0, 72, 133, 210, 15, 132, 187, 254, 255, 255, 72, 137, 208, 72, 137, 209, 131, 225, 1, 72, 209, 232, 72, 15, 189, 242, 72, 131, 246, 63, 131, 238, 1, 72, 9, 200, 137, 241, 72, 211, 226, 133, 246, 72, 15, 73, 194, 65, 41, 243, 133, 255, 15, 133, 254, 0, 0, 0, 102, 15, 239, 192, 242, 72, 15, 42, 192, 65, 129, 251, 196, 251, 255, 255, 125, 45, 65, 129, 251, 195, 251, 255, 255, 15, 132, 63, 1, 0, 0, 72, 137, 198, 49, 210, 72, 193, 230, 54, 15, 149, 194, 72, 193, 232, 10, 72, 9, 208, 72, 193, 224, 10, 102, 15, 239, 192, 242, 72, 15, 42, 192, 72, 131, 196, 8, 68, 137, 223, 91, 65, 94, 65, 95, 93, 233, 189, 1, 0, 0, 15, 31, 68, 0, 0, 68, 137, 216, 41, 208, 116, 73, 131, 248, 63, 15, 143, 232, 0, 0, 0, 137, 193, 72, 137, 243, 247, 217, 72, 211, 227, 137, 193, 72, 133, 219, 15, 149, 195, 72, 211, 238, 15, 182, 219, 72, 9, 243, 49, 246, 73, 137, 223, 233, 211, 254, 255, 255, 15, 31, 0, 72, 137, 240, 72, 211, 224, 247, 217, 73, 137, 199, 72, 211, 238, 233, 189, 254, 255, 255, 15, 31, 68, 0, 0, 73, 137, 247, 49, 246, 233, 174, 254, 255, 255, 102, 15, 31, 68, 0, 0, 76, 137, 250, 76, 1, 194, 73, 17, 241, 77, 137, 202, 73, 15, 189, 242, 72, 131, 246, 63, 131, 238, 1, 72, 137, 208, 65, 131, 195, 64, 137, 241, 247, 217, 72, 211, 232, 137, 241, 73, 211, 226, 72, 211, 226, 76, 9, 208, 72, 133, 210, 15, 149, 194, 15, 182, 210, 72, 9, 208, 233, 254, 254, 255, 255, 15, 31, 128, 0, 0, 0, 0, 72, 137, 194, 102, 15, 239, 192, 72, 247, 218, 242, 72, 15, 42, 194, 65, 129, 251, 196, 251, 255, 255, 15, 141, 37, 255, 255, 255, 65, 129, 251, 195, 251, 255, 255, 15, 132, 167, 0, 0, 0, 72, 137, 195, 49, 210, 72, 193, 227, 54, 15, 149, 194, 72, 193, 232, 10, 72, 9, 208, 72, 193, 224, 10, 72, 247, 216, 233, 240, 254, 255, 255, 15, 31, 132, 0, 0, 0, 0, 0, 65, 191, 1, 0, 0, 0, 49, 246, 233, 3, 254, 255, 255, 15, 31, 0, 242, 15, 16, 21, 88, 1, 0, 0, 102, 15, 46, 208, 122, 2, 116, 126, 72, 137, 198, 72, 193, 230, 53, 15, 132, 196, 254, 255, 255, 72, 137, 194, 131, 224, 1, 102, 15, 239, 201, 242, 15, 16, 5, 73, 1, 0, 0, 72, 209, 234, 72, 9, 208, 72, 15, 186, 232, 62, 72, 137, 194, 72, 247, 218, 133, 255, 72, 15, 69, 194, 242, 72, 15, 42, 200, 242, 15, 88, 201, 242, 15, 92, 202, 242, 15, 89, 193, 102, 15, 40, 209, 242, 15, 92, 209, 242, 15, 89, 192, 242, 15, 89, 194, 242, 15, 88, 193, 233, 113, 254, 255, 255, 242, 15, 16, 21, 240, 0, 0, 0, 235, 142, 102, 15, 31, 68, 0, 0, 65, 184, 1, 0, 0, 0, 69, 49, 201, 233, 114, 253, 255, 255, 242, 15, 89, 5, 218, 0, 0, 0, 242, 15, 90, 192, 243, 15, 90, 192, 242, 15, 89, 5, 210, 0, 0, 0, 233, 142, 252, 255, 255, 15, 31, 68, 0, 0, 243, 15, 30, 250, 129, 255, 255, 3, 0, 0, 126, 68, 242, 15, 16, 13, 188, 0, 0, 0, 242, 15, 89, 193, 129, 255, 254, 7, 0, 0, 126, 26, 242, 15, 89, 193, 129, 239, 254, 7, 0, 0, 184, 255, 3, 0, 0, 57, 199, 15, 79, 248, 129, 199, 255, 3, 0, 0, 72, 193, 231, 52, 102, 72, 15, 110, 215, 242, 15, 89, 194, 195, 15, 31, 132, 0, 0, 0, 0, 0, 129, 255, 2, 252, 255, 255, 125, 40, 242, 15, 16, 13, 120, 0, 0, 0, 242, 15, 89, 193, 129, 255, 57, 248, 255, 255, 125, 44, 242, 15, 89, 193, 129, 199, 146, 7, 0, 0, 184, 2, 252, 255, 255, 57, 199, 15, 76, 248, 129, 199, 255, 3, 0, 0, 72, 193, 231, 52, 102, 72, 15, 110, 215, 242, 15, 89, 194, 195, 15, 31, 64, 0, 129, 199, 200, 7, 0, 0, 72, 193, 231, 52, 102, 72, 15, 110, 215, 242, 15, 89, 194, 195, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 224, 67, 0, 0, 0, 0, 0, 0, 224, 195, 0, 0, 0, 240, 255, 255, 31, 52, 0, 0, 0, 0, 0, 0, 240, 7, 0, 0, 0, 0, 0, 0, 224, 127, 0, 0, 0, 0, 0, 0, 96, 3];
++pub const FMAF: &[u8] = &[156, 80, 81, 82, 86, 87, 65, 80, 65, 81, 65, 82, 65, 83, 85, 72, 137, 229, 72, 131, 228, 240, 72, 129, 236, 128, 0, 0, 0, 243, 15, 127, 76, 36, 16, 243, 15, 127, 84, 36, 32, 243, 15, 127, 92, 36, 48, 243, 15, 127, 100, 36, 64, 243, 15, 127, 108, 36, 80, 243, 15, 127, 116, 36, 96, 243, 15, 127, 124, 36, 112, 15, 40, 216, 15, 40, 193, 15, 40, 202, 15, 40, 211, 232, 72, 0, 0, 0, 243, 15, 111, 76, 36, 16, 243, 15, 111, 84, 36, 32, 243, 15, 111, 92, 36, 48, 243, 15, 111, 100, 36, 64, 243, 15, 111, 108, 36, 80, 243, 15, 111, 116, 36, 96, 243, 15, 111, 124, 36, 112, 72, 137, 236, 93, 65, 91, 65, 90, 65, 89, 65, 88, 95, 94, 90, 89, 88, 157, 233, 154, 2, 0, 0, 15, 31, 128, 0, 0, 0, 0, 243, 15, 30, 250, 243, 15, 90, 192, 243, 15, 90, 201, 242, 15, 89, 200, 102, 15, 239, 219, 243, 15, 90, 218, 102, 15, 40, 195, 85, 72, 137, 229, 72, 131, 236, 64, 242, 15, 88, 193, 102, 72, 15, 126, 193, 72, 137, 202, 72, 137, 200, 72, 193, 234, 52, 37, 255, 255, 255, 31, 129, 226, 255, 7, 0, 0, 72, 61, 0, 0, 0, 16, 15, 133, 194, 0, 0, 0, 129, 250, 255, 7, 0, 0, 15, 132, 193, 0, 0, 0, 102, 15, 40, 224, 242, 15, 92, 225, 102, 15, 46, 220, 122, 22, 117, 20, 102, 15, 40, 224, 242, 15, 92, 227, 102, 15, 46, 225, 122, 6, 15, 132, 146, 0, 0, 0, 72, 137, 77, 200, 137, 85, 212, 243, 15, 17, 85, 208, 242, 15, 17, 77, 216, 242, 15, 17, 69, 224, 242, 15, 17, 93, 232, 232, 161, 1, 0, 0, 242, 15, 16, 93, 232, 242, 15, 16, 69, 224, 133, 192, 242, 15, 16, 77, 216, 139, 85, 212, 72, 139, 77, 200, 243, 15, 16, 85, 208, 117, 83, 72, 137, 200, 49, 210, 72, 193, 232, 63, 102, 15, 47, 217, 15, 151, 194, 57, 194, 15, 132, 219, 0, 0, 0, 242, 15, 92, 216, 242, 15, 88, 217, 201, 102, 15, 239, 192, 72, 141, 81, 1, 49, 246, 102, 15, 47, 195, 102, 15, 239, 192, 64, 15, 151, 198, 72, 131, 233, 1, 57, 198, 72, 15, 68, 202, 102, 72, 15, 110, 233, 242, 15, 90, 197, 195, 15, 31, 132, 0, 0, 0, 0, 0, 129, 234, 106, 3, 0, 0, 131, 250, 22, 118, 13, 242, 15, 90, 192, 201, 195, 15, 31, 128, 0, 0, 0, 0, 191, 32, 0, 0, 0, 243, 15, 17, 85, 216, 242, 15, 17, 77, 224, 242, 15, 17, 69, 232, 232, 66, 1, 0, 0, 242, 15, 16, 69, 232, 242, 15, 16, 77, 224, 133, 192, 243, 15, 16, 85, 216, 116, 199, 191, 32, 0, 0, 0, 243, 15, 17, 85, 224, 242, 15, 17, 77, 232, 232, 108, 0, 0, 0, 243, 15, 16, 85, 224, 191, 32, 0, 0, 0, 243, 15, 17, 85, 252, 243, 15, 16, 69, 252, 243, 15, 90, 192, 242, 15, 88, 69, 232, 242, 15, 17, 69, 232, 232, 244, 0, 0, 0, 133, 192, 116, 45, 191, 16, 0, 0, 0, 232, 100, 0, 0, 0, 242, 15, 16, 69, 232, 233, 116, 255, 255, 255, 102, 15, 31, 132, 0, 0, 0, 0, 0, 242, 15, 92, 200, 242, 15, 88, 217, 233, 32, 255, 255, 255, 15, 31, 0, 191, 32, 0, 0, 0, 232, 55, 0, 0, 0, 242, 15, 16, 69, 232, 233, 71, 255, 255, 255, 137, 249, 131, 225, 63, 223, 224, 133, 193, 116, 2, 219, 226, 15, 174, 92, 36, 248, 131, 224, 63, 9, 68, 36, 248, 133, 76, 36, 248, 116, 11, 247, 209, 33, 76, 36, 248, 15, 174, 84, 36, 248, 49, 192, 195, 131, 231, 63, 15, 174, 92, 36, 248, 9, 124, 36, 248, 15, 174, 84, 36, 248, 49, 192, 195, 80, 49, 192, 137, 249, 217, 60, 36, 128, 100, 36, 1, 243, 8, 108, 36, 1, 217, 44, 36, 15, 174, 28, 36, 192, 229, 3, 128, 100, 36, 1, 159, 8, 108, 36, 1, 15, 174, 20, 36, 89, 195, 80, 15, 174, 28, 36, 88, 193, 232, 3, 37, 0, 12, 0, 0, 195, 49, 192, 217, 55, 15, 174, 95, 28, 195, 49, 192, 72, 255, 199, 116, 8, 217, 103, 255, 15, 174, 87, 27, 195, 80, 80, 104, 255, 255, 0, 0, 104, 127, 3, 0, 0, 217, 36, 36, 104, 128, 31, 0, 0, 15, 174, 20, 36, 72, 131, 196, 40, 195, 131, 231, 63, 80, 15, 174, 28, 36, 94, 223, 224, 9, 240, 33, 248, 195];
+diff --git a/rattle/compiler/backend/x86/encode/src/ivy.rt b/rattle/compiler/backend/x86/encode/src/ivy.rt
+new file mode 100644
+index 0000000000000000000000000000000000000000..697fb9fdfd67278d2247701b2360ad708de3de7f
+--- /dev/null
++++ b/rattle/compiler/backend/x86/encode/src/ivy.rt
+@@ -0,0 +1,224 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Ivy Bridge macro selection, while instructions still have operands and labels.
++//! Only the opt-in, unproved build uses this module. Empty output means keep
++//! the ordinary encoding; a refusal re-compiles the whole function from MIR.
++
++use machine::{Reg, Size, Vreg, Width};
++use x64::{BitsOp, Coding, Inst, Long, Mem, Mix, Op, Rm, ThreeOp, Whole, Xm};
++
++fn emit(out: &mut Vec<u8>, op: Op, coding: Coding) -> bool {
++    let mut bytes = [0u8; 15];
++    let Some(n) = crate::try_encode(&Inst::Op { coding, op }, &mut bytes, 0) else {
++        return false;
++    };
++    out.extend_from_slice(&bytes[..n]);
++    true
++}
++
++fn reg(n: u8) -> Reg { Reg { n: n as u32 } }
++
++fn rr(out: &mut Vec<u8>, s: Size, op: u8, r: u8, m: u8) {
++    let rex = 0x40 + (s == Size::S64) as u8 * 8 + r / 8 * 4 + m / 8;
++    if rex != 0x40 { out.push(rex); }
++    if op == 0xBC || op == 0xBD { out.push(0x0F); }
++    out.extend_from_slice(&[op, 0xC0 + r % 8 * 8 + m % 8]);
++}
++
++fn push(out: &mut Vec<u8>, n: u8) {
++    if n >= 8 { out.push(0x41); }
++    out.push(0x50 + n % 8);
++}
++
++fn pop(out: &mut Vec<u8>, n: u8) {
++    if n >= 8 { out.push(0x41); }
++    out.push(0x58 + n % 8);
++}
++
++// The optimizer may have scheduled spill slots in the 128-byte red zone.
++// Do not use SUB/ADD: the non-destructive shifts, RORX and MULX keep flags.
++fn enter(out: &mut Vec<u8>) {
++    out.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x80]);
++}
++fn leave(out: &mut Vec<u8>) {
++    out.extend_from_slice(&[0x48, 0x8D, 0xA4, 0x24, 0x80, 0, 0, 0]);
++}
++
++// A memory operand may use the old rsp. Only its base needs adjusting.
++fn load(out: &mut Vec<u8>, s: Size, dst: u8, src: Rm, depth: i32) -> bool {
++    let adjusted = match src {
++        Rm::Reg { reg } => {
++            if reg.n == 4 && depth != 0 { return false; }
++            if reg.n == dst as u32 && s == Size::S64 { return true; }
++            src
++        }
++        Rm::Mem { mem: Mem::Base { base, disp } } if base.n == 4 => {
++            let Some(disp) = disp.checked_add(depth) else { return false; };
++            Rm::Mem { mem: Mem::Base { base, disp } }
++        }
++        Rm::Mem { mem: Mem::Indexed { base, index, scale, disp } } if base.n == 4 => {
++            let Some(disp) = disp.checked_add(depth) else { return false; };
++            Rm::Mem { mem: Mem::Indexed { base, index, scale, disp } }
++        }
++        _ => src,
++    };
++    emit(out, Op::Mov { s, dst: reg(dst), src: adjusted }, Coding::Plain)
++}
++
++fn temporary(a: u8, b: u8) -> u8 {
++    if a != 0 && b != 0 { 0 } else if a != 2 && b != 2 { 2 } else { 3 }
++}
++
++fn bits(out: &mut Vec<u8>, kind: BitsOp, s: Size, d: u8, src: Rm) -> bool {
++    if d == 4 || !load(out, s, d, src, 0) { return false; }
++    if kind == BitsOp::Blsi || kind == BitsOp::Blsr {
++        let t = temporary(d, d);
++        enter(out);
++        push(out, t);
++        rr(out, s, 0x8B, t, d);
++        rr(out, s, 0x85, d, d);
++        out.extend_from_slice(&[0x74, 0]);
++        let skip = out.len();
++        if kind == BitsOp::Blsi { rr(out, s, 0xF7, 3, t); }
++        else { rr(out, s, 0xFF, 1, t); }
++        rr(out, s, 0x23, d, t);
++        if kind == BitsOp::Blsi { out.push(0xF9); }
++        else { out.extend_from_slice(&[0xEB, 1]); }
++        let delta = out.len() - skip;
++        out[skip - 1] = delta as u8;
++        if kind == BitsOp::Blsr { out.push(0xF9); }
++        pop(out, t);
++        leave(out);
++        return true;
++    }
++    // Zero: the width, CF=1 and ZF=0. Otherwise set ZF from the count.
++    let leading = kind == BitsOp::Lzcnt;
++    let width = if s == Size::S64 { 64u8 } else { 32 };
++    rr(out, s, if leading { 0xBD } else { 0xBC }, d, d);
++    out.extend_from_slice(&[0x74, 0]);
++    let zero = out.len();
++    if leading {
++        rr(out, s, 0x83, 6, d);
++        out.push(width - 1);
++    } else { rr(out, s, 0x85, d, d); }
++    out.extend_from_slice(&[0xEB, 0]);
++    let nonzero = out.len();
++    out[zero - 1] = (nonzero - zero) as u8;
++    if d >= 8 { out.push(0x41); }
++    out.extend_from_slice(&[0xB8 + d % 8, width, 0, 0, 0]);
++    rr(out, s, 0x85, d, d);
++    out.push(0xF9);
++    let delta = out.len() - nonzero;
++    out[nonzero - 1] = delta as u8;
++    true
++}
++
++fn three(out: &mut Vec<u8>, kind: ThreeOp, s: Size, d: u8, src: Rm, by: u8) -> bool {
++    if d == 4 || by == 4 || kind == ThreeOp::Pdep || kind == ThreeOp::Pext { return false; }
++    let t = temporary(d, by);
++    enter(out);
++    if kind == ThreeOp::Andn {
++        push(out, t);
++        if !load(out, s, t, src, 136) { return false; }
++        if d != by { rr(out, s, 0x8B, d, by); }
++        rr(out, s, 0xF7, 2, d);
++        rr(out, s, 0x23, d, t);
++        pop(out, t);
++    } else {
++        // Read the value before touching the count. This also handles
++        // dst==count, dst==rcx, indexed memory and src==rcx.
++        out.push(0x9C);
++        let save = d == 1 || d == by;
++        let work = if save { t } else { d };
++        if save { push(out, t); }
++        if !load(out, s, work, src, if save { 144 } else { 136 }) { return false; }
++        if by != 1 {
++            if d != 1 { push(out, 1); }
++            rr(out, Size::S64, 0x8B, 1, by);
++        }
++        let digit = if kind == ThreeOp::Shlx { 4 } else if kind == ThreeOp::Shrx { 5 } else { 7 };
++        rr(out, s, 0xD3, digit, work);
++        if by != 1 && d != 1 { pop(out, 1); }
++        if save {
++            rr(out, s, 0x8B, d, work);
++            pop(out, t);
++        }
++        out.push(0x9D);
++    }
++    leave(out);
++    true
++}
++
++fn product(out: &mut Vec<u8>, s: Size, hi: u8, lo: u8, src: Rm) -> bool {
++    if hi == 4 || lo == 4 { return false; }
++    enter(out);
++    out.push(0x9C);
++    let a = hi != 0 && lo != 0;
++    let b = hi != 2 && lo != 2;
++    if a { push(out, 0); }
++    if b { push(out, 2); }
++    if !load(out, s, 0, src, 136 + 8 * (a as i32 + b as i32)) { return false; }
++    rr(out, s, 0xF7, 4, 2);
++    // Parallel copy, including rax/rdx swaps. MULX assigns high last.
++    push(out, 2);
++    push(out, 0);
++    pop(out, lo);
++    pop(out, hi);
++    if b { pop(out, 2); }
++    if a { pop(out, 0); }
++    out.push(0x9D);
++    leave(out);
++    true
++}
++
++// Replicate the low byte/word/dword/qword with AVX1 shuffles. Never read
++// beyond a narrow object: memory broadcasts take the MIR fallback.
++fn splat(out: &mut Vec<u8>, w: Width, dst: Vreg, src: Xm) -> bool {
++    let Xm::Xmm { xmm } = src else { return false; };
++    let mut from = xmm;
++    if w == Width::W8 {
++        if !unpack(out, dst, from, Width::W8) { return false; }
++        from = dst;
++    }
++    if w == Width::W8 || w == Width::W16 {
++        if !unpack(out, dst, from, Width::W16) { return false; }
++        from = dst;
++    }
++    let order = if w == Width::W64 { 0x44 } else { 0 };
++    emit(out, Op::Pshufd { dst, src: from, order }, Coding::Vex)
++}
++
++fn unpack(out: &mut Vec<u8>, dst: Vreg, first: Vreg, w: Width) -> bool {
++    let by = Whole::Lanes { op: x64::LaneOp::UnpackLow, w };
++    emit(out, Op::Vector { by, dst, first, src: Xm::Xmm { xmm: first } }, Coding::Vex)
++}
++
++pub fn expand(inst: &Inst, out: &mut Vec<u8>) -> bool {
++    let Inst::Op { op, .. } = *inst else { return true; };
++    match op {
++        Op::Bits { op: BitsOp::Popcnt, .. } => true,
++        Op::Bits { op, s, dst, src } => bits(out, op, s, dst.n as u8, src),
++        Op::Three { op, s, dst, src, by } => three(out, op, s, dst.n as u8, src, by.n as u8),
++        Op::Rorx { s, dst, src, count } => {
++            let d = dst.n as u8;
++            if d == 4 || !load(out, s, d, src, 0) { return false; }
++            enter(out);
++            out.push(0x9C);
++            rr(out, s, 0xC1, 1, d);
++            out.extend_from_slice(&[count, 0x9D]);
++            leave(out);
++            true
++        }
++        Op::Mulx { s, high, low, src } => product(out, s, high.n as u8, low.n as u8, src),
++        Op::Fma { .. } => false,
++        Op::MixLanes { f, .. } => f == Mix::Tops,
++        Op::Vector { by: Whole::Spread { w }, dst, src, .. } => splat(out, w, dst, src),
++        Op::Vector { by: Whole::ShiftBy { .. }, .. } => false,
++        Op::Long { op } => match op {
++            Long::Load { .. } | Long::Store { .. } | Long::Move { .. } | Long::WidenFloats { .. } => true,
++            Long::Vector { by: Whole::Floats { .. }, .. } => true,
++            Long::Signs { w, .. } => w == Width::W32 || w == Width::W64,
++            _ => false,
++        },
++        _ => true,
++    }
++}

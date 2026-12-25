@@ -1,0 +1,29 @@
+{
+  "upstream": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "tree": "9493ee9075eac51400db09d3dbdb5c37357a0a0f",
+  "patch": "83aa5491393737044a0c1514cd69f983f6bbd363cbcb67545c3a6501c36f987b",
+  "files": {
+    "rattle/compiler/backend/codegen/baseline/src/memory/routines.rt": "893f4d5f55fe12dabfaaa6501a74482e2a327e59ec9c6630da0e903bc146b539",
+    "rattle/compiler/backend/codegen/optimizing/x86/assemble/BUILD.bazel": "ecb5eb6e44233b62d05d8d4387ab8e395a5a4be2f1dafd439e16286366bcb935",
+    "rattle/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt": "59e58b133c8e69d3f7371eb36c068de9c537dc1bbc83c31c9215223230ffdde2",
+    "rattle/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt": "e493742c3e6087167a4fa7b84594c5b9519496c55396187804bca365ab84bf44",
+    "rattle/compiler/backend/codegen/quick/src/encode.rt": "21a6bace93987bc25dac972c5924918ab82f86e4480de486a8f451d962035754",
+    "rattle/compiler/backend/codegen/quick/src/encode/floats.rt": "5c9b66dabedb53c974d62da3d791e050502e4c07101c86bfa63b7e085bc8e384",
+    "rattle/compiler/backend/codegen/quick/src/encode/vectors.rt": "11abc182cb7f97598e0b19f2e0d33dca81088e999bd84f0a6464330dad496e99",
+    "rattle/compiler/backend/codegen/quick/src/encode/words.rt": "dc48b3d1dcdd589e747421f57109721aebe69e91578a6852abccc847ce77e7b3",
+    "rattle/compiler/backend/x86/assembler/src/encode.rt": "3d439bf7dcfb04dad7e7cad7fbe49110d1b96270ada626acf1f5db51270c2779",
+    "rattle/compiler/backend/x86/assembler/src/lib.rt": "6e2b492e273a68b2c565a0910dd6106459842610c7f4ff6f246fc75bdb202453",
+    "rattle/compiler/backend/x86/encode/src/lib.rt": "53a61d8f1b0b0525391f0e3e5c8d6dbcc660c15cb4fdf23bdef8df54aae66efd",
+    "rattle/compiler/cli/rattle/src/main.rt": "4c90cf196366f3a925ac6016d9df11ba9d51129fd2f4ec053b485f701004d5a0",
+    "rattle/compiler/cli/src/arguments.rt": "d50ac5caa81bf1700f67fefe741e27e17ca1c161bb9f4c86060cd2ab94059025",
+    "rattle/compiler/cli/src/header.rt": "241a0d03468ff722f7425abf515c6ce6efb4139e1716ad3c9d53dfcccde9081a",
+    "rattle/compiler/cli/src/lib.rt": "a1ef1319c89d52a3e8fea588aa50f33695dd7f9dd92799664e8afa835c27cc28",
+    "rattle/compiler/limits/src/lib.rt": "48e85ec1a455ecd703e513a9b053f4cf5936a685b580abf02dc9673ae800fa15",
+    "rattle/compiler/backend/x86/assembler/src/software.rt": "27d70699ebb2db7a2af7b004f3946b8613887df3949c74db29323744216cb651",
+    "rattle/compiler/backend/x86/encode/src/ivy.rt": "e8a03f40d432f978c9f88bc06035627a576ebef78d9f26611233dfddbe622bc8"
+  },
+  "graph": "a579b5dc721a00a93586c076752f4656c0706cda76e34e4d77d956a96b57b2a3",
+  "closure": "56a23f0f2c29c6c8bda57d703a083b1d37b1d844125bd6f443380b5f9222974e",
+  "crates": 195,
+  "sources": 3555
+}
